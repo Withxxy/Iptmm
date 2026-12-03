@@ -4,7 +4,7 @@
 
 ```text
 ================================================
-                 Iptmm 1.0.2
+                 Iptmm 1.0.3
 ================================================
  引擎：iptables / ip6tables（独立链 IPTMM_*）
  状态：规则已挂载    管理器：systemd    启用：2 条 / 暂停：0 条
@@ -34,6 +34,14 @@ curl -fL --retry 3 -o /usr/local/bin/iptmm \
   https://raw.githubusercontent.com/Withxxy/Iptmm/main/iptmm.sh \
   && chmod 755 /usr/local/bin/iptmm && iptmm
 ```
+
+> 想先校验 SHA256 与语法再安装（可选）：
+> ```bash
+> curl -fLO https://raw.githubusercontent.com/Withxxy/Iptmm/main/iptmm.sh \
+>   && curl -fLO https://raw.githubusercontent.com/Withxxy/Iptmm/main/iptmm.sh.sha256 \
+>   && sha256sum -c iptmm.sh.sha256 && bash -n iptmm.sh \
+>   && install -m 755 iptmm.sh /usr/local/bin/iptmm && rm -f iptmm.sh iptmm.sh.sha256 && iptmm
+> ```
 
 ## 菜单说明
 

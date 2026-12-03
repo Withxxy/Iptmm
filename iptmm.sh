@@ -3,7 +3,7 @@
 # 配置唯一数据源：/etc/iptmm/config.toml
 # 所有规则挂载于独立链 IPTMM_*，不冲刷宿主机或 Docker 原有防火墙规则。
 
-VERSION="1.0.2"
+VERSION="1.0.3"
 umask 077
 
 RULE_DIR="/etc/iptmm"
@@ -11,6 +11,7 @@ CONF="$RULE_DIR/config.toml"
 BACKUP_DIR="$RULE_DIR/backups"
 MANAGER="/usr/local/bin/iptmm"
 SYSCTL_FILE="/etc/sysctl.d/99-iptmm.conf"
+SYSCTL_SNAPSHOT="$RULE_DIR/.sysctl-orig"
 SCRIPT_URL="${IPTMM_SCRIPT_URL:-https://raw.githubusercontent.com/Withxxy/Iptmm/main/iptmm.sh}"
 IPTMM_GH_PROXY="${IPTMM_GH_PROXY:-}"
 IPTMM_NO_EXT_IP="${IPTMM_NO_EXT_IP:-0}"
@@ -61,9 +62,9 @@ Iptmm $VERSION - 基于 iptables / ip6tables 独立链的内核端口转发管�
   list          查看转发规则、入口地址与内核流量统计
   status        查看服务状态、sysctl 内核参数与 IPTMM_* 链规则
   test          运行综合连通性测试（内核参数 / 链挂载 / 目标 TCP / Ping）
-  apply         校验 /etc/iptmm/config.toml 并应用到内核防火墙与 sysctl
+  apply         校验 /etc/iptmm/config.toml 并应用到内核防火墙与 sysctl（可加 --allow-ssh-port）
   sync          重新解析域名目标并增量热同步内核转发规则
-  reload        强制完整重建 IPTMM_* 内核链并刷新 sysctl
+  reload        强制完整重建 IPTMM_* 内核链并刷新 sysctl（可加 --allow-ssh-port）
   clear-runtime 仅清理运行时 IPTMM_* 内核规则（保留 config.toml）
   diag          生成适合复制给 AI 的排障诊断摘要（默认自动脱敏，加 --raw 输出原文）
   auto-update   管理每日 04:30 自动更新（默认关闭；on / off / status）
@@ -275,7 +276,8 @@ log_auto_update() {
   sz="$(wc -c < "$AUTO_UPDATE_LOG" 2>/dev/null || echo 0)"
   if (( sz > 204800 )); then
     local tmp
-    tmp="$(mktemp /tmp/iptmm-autolog.XXXXXX 2>/dev/null)" || return 0
+    tmp="$(mktemp /var/log/.iptmm-autolog.XXXXXX 2>/dev/null)" || return 0
+    chmod 600 "$tmp" 2>/dev/null || true
     tail -n 500 "$AUTO_UPDATE_LOG" > "$tmp" 2>/dev/null && mv -f "$tmp" "$AUTO_UPDATE_LOG" 2>/dev/null || rm -f "$tmp"
   fi
 }
@@ -335,6 +337,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+UMask=0077
 TimeoutStartSec=180
 EnvironmentFile=-$AUTO_UPDATE_ENV
 ExecStart=$MANAGER --update-auto
@@ -562,7 +565,16 @@ ensure_toml_parser() {
     yum install -y -q python3 python3-tomli >/dev/null 2>&1 || yum install -y -q python3 >/dev/null 2>&1 || true
   fi
   if ! toml_module_available && command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1; then
-    python3 -m pip install --quiet tomli >/dev/null 2>&1 || python3 -m pip install --quiet --break-system-packages tomli >/dev/null 2>&1 || true
+    local req_tmp
+    req_tmp="$(mktemp 2>/dev/null)" || req_tmp=""
+    if [[ -n "$req_tmp" ]]; then
+      cat > "$req_tmp" <<'REQ'
+tomli==2.0.2 --hash=sha256:2ebe24485c53d303f690b0ec092806a085f07af5a5aa1464f3931eec36caaa38 --hash=sha256:d46d457a85337051c36524bc5349dd91b1877838e2979ac5ced3e710ed8a60ed
+REQ
+      python3 -m pip install --quiet --require-hashes --only-binary :all: -r "$req_tmp" >/dev/null 2>&1 \
+        || python3 -m pip install --quiet --break-system-packages --require-hashes --only-binary :all: -r "$req_tmp" >/dev/null 2>&1 || true
+      rm -f "$req_tmp"
+    fi
   fi
   if toml_module_available; then ok "TOML 解析依赖已就绪"; return 0; fi
   err "仍未找到 tomllib/tomli。请安装 Python 3.11+，或执行 pip3 install tomli 后重试。"
@@ -666,6 +678,14 @@ def read_config(p):
     if snat_mode not in ("auto", "masquerade", "snat"):
         raise ValueError("network.snat_mode 仅支持 auto / masquerade / snat")
 
+    BLOCKED_META_IPS = {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("169.254.170.2"),
+        ipaddress.ip_address("100.100.100.200"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+    BLOCKED_META_HOSTS = {"metadata.google.internal", "metadata.azure.com", "instance-data"}
+
     seen = []
     for n, r in enumerate(rules, 1):
         if not isinstance(r, dict):
@@ -673,11 +693,16 @@ def read_config(p):
         if "listen" not in r or "remote" not in r:
             raise ValueError(f"第 {n} 条 rule 缺少 listen 或 remote")
         lhost, lport, lfam = parse_hp(str(r["listen"]))
-        _, _, rfam = parse_hp(str(r["remote"]))
+        rhost, _, rfam = parse_hp(str(r["remote"]))
         if lfam == "host":
             raise ValueError(f"第 {n} 条规则监听地址必须是 IP（0.0.0.0:端口 或 [::]:端口），不能是域名")
-        if rfam in ("v4", "v6") and lfam != rfam:
-            raise ValueError(f"第 {n} 条规则跨协议栈（{lfam} -> {rfam}）：iptables 内核转发仅支持同协议栈，跨栈请使用 Realmm")
+        if rfam in ("v4", "v6"):
+            if ipaddress.ip_address(rhost) in BLOCKED_META_IPS:
+                raise ValueError(f"第 {n} 条规则目标地址禁止指向云平台实例元数据服务（{rhost}）")
+            if lfam != rfam:
+                raise ValueError(f"第 {n} 条规则跨协议栈（{lfam} -> {rfam}）：iptables 内核转发仅支持同协议栈，跨栈请使用 Realmm")
+        elif rhost.lower().rstrip(".") in BLOCKED_META_HOSTS:
+            raise ValueError(f"第 {n} 条规则目标域名禁止指向云平台实例元数据服务（{rhost}）")
         proto = str(r.get("proto", def_proto)).lower()
         if proto not in ("tcp", "udp", "both"):
             raise ValueError(f"第 {n} 条规则 proto 无效（仅支持 tcp / udp / both）：{proto}")
@@ -1276,11 +1301,73 @@ port_in_system() {
   '
 }
 
+port_is_ssh_protected() {
+  local port="$1" proto="${2:-both}"
+  [[ "$proto" == "udp" ]] && return 1
+  python3 - "$port" <<'PY'
+import glob, os, re, shutil, subprocess, sys
+
+want = int(sys.argv[1])
+override = os.environ.get("IPTMM_TEST_SSH_PORTS", "").strip()
+if override:
+    ports = {int(x) for x in override.split(",") if x.strip().isdigit()}
+    raise SystemExit(0 if want in ports else 1)
+
+ports = set()
+ssh_conn = os.environ.get("SSH_CONNECTION", "").split()
+if len(ssh_conn) >= 4 and ssh_conn[3].isdigit():
+    ports.add(int(ssh_conn[3]))
+
+listening_tcp = set()
+if shutil.which("ss"):
+    res = subprocess.run(["ss", "-H", "-lntp"], capture_output=True, text=True)
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            m = re.search(r":(\d+)$", parts[3])
+            if not m:
+                continue
+            p = int(m.group(1))
+            listening_tcp.add(p)
+            if '"sshd"' in line or '"dropbear"' in line:
+                ports.add(p)
+
+cfg_ports = set()
+cfg_files = []
+if os.path.isfile("/etc/ssh/sshd_config"):
+    cfg_files.append("/etc/ssh/sshd_config")
+cfg_files.extend(sorted(glob.glob("/etc/ssh/sshd_config.d/*.conf")))
+for cf in cfg_files:
+    try:
+        with open(cf, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                s = raw.split("#", 1)[0].strip()
+                m = re.match(r"(?i)^Port\s+(\d+)\s*$", s)
+                if m:
+                    cfg_ports.add(int(m.group(1)))
+    except OSError:
+        pass
+if cfg_files and not cfg_ports:
+    cfg_ports.add(22)
+for p in cfg_ports:
+    if p in listening_tcp:
+        ports.add(p)
+
+raise SystemExit(0 if want in ports else 1)
+PY
+}
+
 confirm_system_port_ok() {
   local port="$1" fam="$2" proto="${3:-both}" ans
+  if port_is_ssh_protected "$port" "$proto"; then
+    err "安全拦截：端口 $port（TCP）是当前本机 SSH 监听端口，PREROUTING 转发会导致远程失联，请更换其他端口！"
+    return 1
+  fi
   if port_in_system "$port" "$fam" "$proto"; then
     warn "检测到本机已有服务正在监听端口 $port（$fam/$proto）！"
-    warn "继续添加会在 PREROUTING 优先劫持该端口外部入站流量（切勿劫持当前 SSH 端口，否则会失联）。"
+    warn "继续添加会在 PREROUTING 优先劫持该端口外部入站流量。"
     read -r -p "仍要继续使用端口 $port？[y/N] " ans
     [[ "$ans" == y || "$ans" == Y ]] || return 1
   fi
@@ -1304,11 +1391,73 @@ random_port() {
   return 1
 }
 
+snapshot_sysctl_keys() {
+  local key proc_path val
+  mkdir -p "$RULE_DIR" 2>/dev/null || return 0
+  chmod 700 "$RULE_DIR" 2>/dev/null || true
+  if [[ ! -f "$SYSCTL_SNAPSHOT" ]]; then
+    : > "$SYSCTL_SNAPSHOT" 2>/dev/null || return 0
+    chmod 600 "$SYSCTL_SNAPSHOT" 2>/dev/null || true
+  fi
+  for key in "$@"; do
+    [[ -n "$key" ]] || continue
+    grep -q "^${key}=" "$SYSCTL_SNAPSHOT" 2>/dev/null && continue
+    proc_path="/proc/sys/${key//.//}"
+    [[ -r "$proc_path" ]] || continue
+    val="$(head -n 1 "$proc_path" 2>/dev/null | tr -d '[:space:]')"
+    [[ -n "$val" ]] && printf '%s=%s\n' "$key" "$val" >> "$SYSCTL_SNAPSHOT"
+  done
+}
+
+has_other_forwarder() {
+  command -v ip >/dev/null 2>&1 || return 1
+  ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -Eq '^(docker[0-9]*|br-[0-9a-f]+|podman[0-9]*|cni[0-9]*|flannel\.[0-9]+|cali[0-9a-f]+|wg[0-9a-zA-Z_-]*|tailscale[0-9]*|tun[0-9]+|tap[0-9]+|virbr[0-9]*|lxcbr[0-9]*)$'
+}
+
+other_sysctl_conf_defines_key() {
+  local key="$1" f
+  for f in /etc/sysctl.conf /etc/sysctl.d/*.conf; do
+    [[ -f "$f" && "$f" != "$SYSCTL_FILE" ]] || continue
+    if grep -Eq "^[[:space:]]*${key//./\\.}[[:space:]]*=" "$f" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+restore_unused_sysctls() {
+  local mode="${1:-partial}" line key val kept_fwd=0 other_fwd=0
+  [[ -f "$SYSCTL_SNAPSHOT" ]] || return 0
+  has_other_forwarder && other_fwd=1
+  while IFS='=' read -r key val || [[ -n "$key" ]]; do
+    [[ -n "$key" && -n "$val" && "$key" != \#* ]] || continue
+    if [[ -f "$SYSCTL_FILE" ]] && grep -Eq "^[[:space:]]*${key//./\\.}[[:space:]]*=" "$SYSCTL_FILE" 2>/dev/null; then
+      continue
+    fi
+    if other_sysctl_conf_defines_key "$key"; then
+      continue
+    fi
+    if (( other_fwd )) && [[ "$key" == *.ip_forward || "$key" == *.forwarding || "$key" == *.accept_ra ]]; then
+      kept_fwd=1
+      continue
+    fi
+    sysctl -w "${key}=${val}" >/dev/null 2>&1 || true
+  done < "$SYSCTL_SNAPSHOT"
+  if [[ "$mode" == "uninstall" ]]; then
+    if (( kept_fwd )); then
+      warn "检测到本机存在容器或组网虚拟网卡，已保留 ip_forward 转发参数以免影响其他服务"
+    fi
+    rm -f "$SYSCTL_SNAPSHOT"
+  fi
+}
+
 apply_sysctl_tuning() {
   load_config_meta
-  [[ "$CFG_MANAGE_SYSCTL" == "true" ]] || return 0
-  local has_v4=0 has_v6=0 has_local4=0 had_localnet=0 i iface rhost
-  [[ -f "$SYSCTL_FILE" ]] && grep -q '^net\.ipv4\.conf\.all\.route_localnet = 1' "$SYSCTL_FILE" 2>/dev/null && had_localnet=1
+  if [[ "$CFG_MANAGE_SYSCTL" != "true" ]]; then
+    return 0
+  fi
+  local has_v4=0 has_v6=0 has_local4=0 i iface="" rhost
+  local -a touch_keys=()
   load_rules
   for ((i=0; i<${#EP_LISTENS[@]}; i++)); do
     if [[ "${EP_LISTENS[i]}" == \[*\]* ]]; then
@@ -1321,8 +1470,24 @@ apply_sysctl_tuning() {
       fi
     fi
   done
+  (( has_v4 )) && touch_keys+=("net.ipv4.ip_forward")
+  (( has_local4 )) && touch_keys+=("net.ipv4.conf.all.route_localnet")
+  if (( has_v6 )) && ipv6_kernel_available; then
+    touch_keys+=(
+      "net.ipv6.conf.all.forwarding"
+      "net.ipv6.conf.default.forwarding"
+      "net.ipv6.conf.all.accept_ra"
+      "net.ipv6.conf.default.accept_ra"
+    )
+    iface="$(ip -6 route show default 2>/dev/null | awk '{for(j=1;j<=NF;j++) if($j=="dev"){print $(j+1); exit}}')"
+    [[ -n "$iface" ]] && touch_keys+=("net.ipv6.conf.${iface}.accept_ra")
+  fi
+  if ((${#touch_keys[@]})); then
+    snapshot_sysctl_keys "${touch_keys[@]}"
+  fi
+  mkdir -p /etc/sysctl.d 2>/dev/null || true
   local tmp
-  tmp="$(mktemp /tmp/iptmm-sysctl.XXXXXX)" || return 1
+  tmp="$(mktemp /etc/sysctl.d/.99-iptmm.XXXXXX 2>/dev/null)" || return 1
   {
     printf '# Generated by Iptmm\n'
     (( has_v4 )) && printf 'net.ipv4.ip_forward = 1\n'
@@ -1332,21 +1497,18 @@ apply_sysctl_tuning() {
       printf 'net.ipv6.conf.default.forwarding = 1\n'
       printf 'net.ipv6.conf.all.accept_ra = 2\n'
       printf 'net.ipv6.conf.default.accept_ra = 2\n'
-      iface="$(ip -6 route show default 2>/dev/null | awk '{for(j=1;j<=NF;j++) if($j=="dev"){print $(j+1); exit}}')"
       [[ -n "$iface" ]] && printf 'net.ipv6.conf.%s.accept_ra = 2\n' "$iface"
     fi
   } > "$tmp"
   chmod 644 "$tmp"
   mv -f "$tmp" "$SYSCTL_FILE"
   sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || true
-  if (( had_localnet && !has_local4 )); then
-    sysctl -w net.ipv4.conf.all.route_localnet=0 >/dev/null 2>&1 || true
-  fi
+  restore_unused_sysctls partial
 }
 
 ipt_engine() {
   python3 - "$CONF" "$1" <<'PY'
-import fcntl, ipaddress, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
+import fcntl, glob, ipaddress, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 
 try:
     import tomllib
@@ -1354,9 +1516,15 @@ except ImportError:
     import tomli as tomllib
 
 conf_path, mode = sys.argv[1], sys.argv[2]
-conf_dir = os.path.dirname(os.path.abspath(conf_path)) or "/tmp"
-STATE_FILE = os.environ.get("IPTMM_STATE_FILE") or ("/run/iptmm.state" if os.path.isdir("/run") else "/tmp/.iptmm.state")
-LOCK_FILE = os.environ.get("IPTMM_LOCK_FILE") or ("/run/iptmm.lock" if os.path.isdir("/run") else "/tmp/.iptmm.lock")
+conf_dir = os.path.dirname(os.path.abspath(conf_path)) or "/etc/iptmm"
+RUN_DIR = "/run/iptmm" if os.path.isdir("/run") else os.path.join(conf_dir, ".run")
+try:
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    os.chmod(RUN_DIR, 0o700)
+except OSError:
+    pass
+STATE_FILE = os.environ.get("IPTMM_STATE_FILE") or os.path.join(RUN_DIR, "state.json")
+LOCK_FILE = os.environ.get("IPTMM_LOCK_FILE") or os.path.join(RUN_DIR, "iptmm.lock")
 DNS_CACHE_FILE = os.environ.get("IPTMM_DNS_CACHE") or os.path.join(conf_dir, ".dns-cache.json")
 V4_BIN = os.environ.get("IPTMM_V4_BIN") or "iptables"
 V6_BIN = os.environ.get("IPTMM_V6_BIN") or "ip6tables"
@@ -1664,9 +1832,73 @@ for idx, r in enumerate(rules, 1):
     if rfam not in ("v4", "v6"):
         domain_queries.setdefault(f"{rhost}:{lfam}", (rhost, rport, lfam))
 
+BLOCKED_META_IPS = {
+    ipaddress.ip_address("169.254.169.254"),
+    ipaddress.ip_address("169.254.170.2"),
+    ipaddress.ip_address("100.100.100.200"),
+    ipaddress.ip_address("fd00:ec2::254"),
+}
+
+
+def detect_ssh_ports():
+    override = os.environ.get("IPTMM_TEST_SSH_PORTS", "").strip()
+    if override:
+        return {int(x) for x in override.split(",") if x.strip().isdigit()}
+    ports = set()
+    ssh_conn = os.environ.get("SSH_CONNECTION", "").split()
+    if len(ssh_conn) >= 4 and ssh_conn[3].isdigit():
+        ports.add(int(ssh_conn[3]))
+    listening_tcp = set()
+    if shutil.which("ss"):
+        res = subprocess.run(["ss", "-H", "-lntp"], capture_output=True, text=True)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                m = re.search(r":(\d+)$", parts[3])
+                if not m:
+                    continue
+                p = int(m.group(1))
+                listening_tcp.add(p)
+                if '"sshd"' in line or '"dropbear"' in line:
+                    ports.add(p)
+    cfg_ports = set()
+    cfg_files = []
+    if os.path.isfile("/etc/ssh/sshd_config"):
+        cfg_files.append("/etc/ssh/sshd_config")
+    cfg_files.extend(sorted(glob.glob("/etc/ssh/sshd_config.d/*.conf")))
+    for cf in cfg_files:
+        try:
+            with open(cf, "r", encoding="utf-8", errors="ignore") as f:
+                for raw in f:
+                    s = raw.split("#", 1)[0].strip()
+                    m = re.match(r"(?i)^Port\s+(\d+)\s*$", s)
+                    if m:
+                        cfg_ports.add(int(m.group(1)))
+        except OSError:
+            pass
+    if cfg_files and not cfg_ports:
+        cfg_ports.add(22)
+    for p in cfg_ports:
+        if p in listening_tcp:
+            ports.add(p)
+    return ports
+
+
+allow_ssh = os.environ.get("IPTMM_ALLOW_SSH_PORT") == "1"
+protected_ssh_ports = set() if allow_ssh else detect_ssh_ports()
+
 resolved_map = resolve_all_domains(domain_queries, per_timeout=5.0, total_budget=15.0)
 
 for idx, r, lhost, lport, lfam, rhost, rport, rfam in parsed_rules:
+    proto = str(r.get("proto", def_proto)).lower()
+    protos = ["tcp", "udp"] if proto == "both" else [proto]
+    if "tcp" in protos and int(lport) in protected_ssh_ports:
+        raise RuntimeError(
+            f"安全拦截：第 {idx} 条规则监听 TCP 端口 {lport} 与本机 SSH 服务端口冲突，应用后会导致远程失联！"
+            "如确需强制覆盖，请执行 iptmm apply --allow-ssh-port"
+        )
     if rfam in ("v4", "v6"):
         rip = rhost
     else:
@@ -1689,8 +1921,8 @@ for idx, r, lhost, lport, lfam, rhost, rport, rfam in parsed_rules:
                     continue
             else:
                 raise RuntimeError(err_msg)
-    proto = str(r.get("proto", def_proto)).lower()
-    protos = ["tcp", "udp"] if proto == "both" else [proto]
+    if ipaddress.ip_address(rip) in BLOCKED_META_IPS:
+        raise RuntimeError(f"安全拦截：第 {idx} 条规则目标地址解析为云平台实例元数据地址（{rip}），已拒绝挂载")
     item = (idx, lhost, lport, rip, rport, protos)
     if lfam == "v4":
         v4_rules.append(item)
@@ -1871,6 +2103,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+UMask=0077
 RemainAfterExit=yes
 ExecStart=$MANAGER sync
 ExecReload=$MANAGER sync
@@ -1937,7 +2170,7 @@ svc() {
 }
 
 apply_config() {
-  local backup="${1:-}"
+  local backup="${1:-}" allow_ssh="${2:-0}"
   [[ -s "$CONF" ]] || { err "配置文件不存在：$CONF"; return 1; }
   if ! toml_validate "$CONF"; then
     err "TOML 校验失败"
@@ -1951,6 +2184,8 @@ apply_config() {
   rm -f "$RUNTIME_STOPPED"
   if [[ "$(toml_count "$CONF")" == "0" ]]; then
     ipt_engine clear >/dev/null 2>&1 || true
+    rm -f "$SYSCTL_FILE"
+    restore_unused_sysctls partial
     if service_exists; then
       svc stop >/dev/null 2>&1 || true
       svc disable >/dev/null 2>&1 || true
@@ -1959,9 +2194,9 @@ apply_config() {
     return 0
   fi
 
-  apply_sysctl_tuning
   local res
-  if res="$(ipt_engine apply 2>&1)"; then
+  if res="$(IPTMM_ALLOW_SSH_PORT="$allow_ssh" ipt_engine apply 2>&1)"; then
+    apply_sysctl_tuning
     write_service || true
     svc enable >/dev/null 2>&1 || true
     if ! service_active; then
@@ -2480,12 +2715,14 @@ sync_rules() {
   toml_validate "$CONF" >/dev/null || { (( ! ddns_mode )) && toml_validate "$CONF"; return 1; }
   if [[ "$(toml_count "$CONF")" == "0" ]]; then
     ipt_engine clear >/dev/null 2>&1 || true
+    rm -f "$SYSCTL_FILE"
+    restore_unused_sysctls partial
     (( ! ddns_mode )) && warn "当前无启用规则，已清空运行时链"
     return 0
   fi
-  apply_sysctl_tuning
   local res
   if res="$(ipt_engine sync 2>&1)"; then
+    apply_sysctl_tuning
     (( ! ddns_mode )) && ok "规则热同步成功（$res）"
     return 0
   else
@@ -2495,17 +2732,20 @@ sync_rules() {
 }
 
 reload_rules() {
+  local allow_ssh="${1:-0}"
   [[ -s "$CONF" ]] || { err "配置文件不存在：$CONF"; return 1; }
   toml_validate "$CONF" || return 1
   rm -f "$RUNTIME_STOPPED"
   if [[ "$(toml_count "$CONF")" == "0" ]]; then
     ipt_engine clear >/dev/null 2>&1 || true
+    rm -f "$SYSCTL_FILE"
+    restore_unused_sysctls partial
     warn "当前无启用规则，已清空运行时链"
     return 0
   fi
-  apply_sysctl_tuning
   local res
-  if res="$(ipt_engine reload 2>&1)"; then
+  if res="$(IPTMM_ALLOW_SSH_PORT="$allow_ssh" ipt_engine reload 2>&1)"; then
+    apply_sysctl_tuning
     ok "规则与 sysctl 已强制重载（$res）"
   else
     err "规则重载失败：$res"
@@ -2755,7 +2995,11 @@ def mask_dom(m):
     return f"***.{m.group(1)}"
 
 
-text = re.sub(r'(?i)\b(password|passwd|pwd|token|secret|key|auth)\s*([=:])\s*("[^"]*"|\'[^\']*\'|[^\s,;]+)', r'\1\2"***"', text)
+text = re.sub(
+    r'(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pwd|token|secret|key|auth|credential|psk)[A-Za-z0-9_.-]*)\s*([=:])\s*("[^"]*"|\'[^\']*\'|(?:Bearer\s+|Basic\s+)?[^\s,;#\r\n]+)',
+    r'\1\2"***"',
+    text,
+)
 text = re.sub(r'\b(?:[A-Za-z0-9-]+\.)+([A-Za-z]{2,})(?=:\d+\b|["\';\s]|$)', mask_dom, text, flags=re.M)
 text = re.sub(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', mask_v4, text)
 text = re.sub(r'(?<![0-9A-Fa-f:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?![0-9A-Fa-f:])', mask_v6, text)
@@ -2919,6 +3163,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+UMask=0077
 TimeoutStartSec=45
 ExecStart=$MANAGER sync --ddns
 SERVICE
@@ -2996,10 +3241,13 @@ uninstall_iptmm() {
   else
     rm -f /etc/init.d/iptmm
   fi
-  if [[ -f "$SYSCTL_FILE" ]] && grep -q '^net\.ipv4\.conf\.all\.route_localnet = 1' "$SYSCTL_FILE" 2>/dev/null; then
+  if [[ ! -f "$SYSCTL_SNAPSHOT" && -f "$SYSCTL_FILE" ]] && grep -q '^net\.ipv4\.conf\.all\.route_localnet = 1' "$SYSCTL_FILE" 2>/dev/null; then
     sysctl -w net.ipv4.conf.all.route_localnet=0 >/dev/null 2>&1 || true
   fi
-  rm -f "$SYSCTL_FILE" "$RUNTIME_STOPPED" "$DNS_CACHE" /etc/cron.d/iptmm-ddns /run/iptmm.state /tmp/.iptmm.state /run/iptmm.lock /tmp/.iptmm.lock
+  rm -f "$SYSCTL_FILE"
+  restore_unused_sysctls uninstall
+  rm -rf /run/iptmm "$RULE_DIR/.run"
+  rm -f "$RUNTIME_STOPPED" "$DNS_CACHE" /etc/cron.d/iptmm-ddns /run/iptmm.state /tmp/.iptmm.state /run/iptmm.lock /tmp/.iptmm.lock
   if command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -Fq "$DDNS_CRON_TAG"; then
     local cur
     cur="$(crontab -l 2>/dev/null | grep -Fv "$DDNS_CRON_TAG" || true)"
@@ -3232,9 +3480,28 @@ TOML
   verify_script_sha256 "$sha_sample" 1 "file://${sha_sample}.sha256" || return 1
   printf '0000000000000000000000000000000000000000000000000000000000000000  sample.txt\n' > "${sha_sample}.sha256"
   if verify_script_sha256 "$sha_sample" 1 "file://${sha_sample}.sha256" >/dev/null 2>&1; then return 1; fi
+  # 云平台实例元数据地址必须被拦截
+  local meta_conf="$tmp/meta_ip.toml" meta_host_conf="$tmp/meta_host.toml"
+  printf '[[rules]]\nlisten = "0.0.0.0:10081"\nremote = "169.254.169.254:80"\n' > "$meta_conf"
+  if toml_validate "$meta_conf" >/dev/null 2>&1; then return 1; fi
+  printf '[[rules]]\nlisten = "0.0.0.0:10081"\nremote = "metadata.google.internal:80"\n' > "$meta_host_conf"
+  if toml_validate "$meta_host_conf" >/dev/null 2>&1; then return 1; fi
+
+  # SSH 端口防失联保护测试（TCP/both 默认拦截，纯 UDP 放行，--allow-ssh-port 显式放行）
+  local ssh_conf="$tmp/ssh_guard.toml" ssh_udp_conf="$tmp/ssh_udp.toml"
+  printf '[[rules]]\nlisten = "0.0.0.0:2222"\nremote = "198.51.100.10:22"\nproto = "tcp"\n' > "$ssh_conf"
+  printf '[[rules]]\nlisten = "0.0.0.0:2222"\nremote = "198.51.100.10:53"\nproto = "udp"\n' > "$ssh_udp_conf"
+  CONF="$ssh_conf"
+  if IPTMM_TEST_SSH_PORTS="2222" IPTMM_STATE_FILE="$tmp/st.json" IPTMM_LOCK_FILE="$tmp/lk" ipt_engine check >/dev/null 2>&1; then return 1; fi
+  IPTMM_TEST_SSH_PORTS="2222" IPTMM_ALLOW_SSH_PORT="1" IPTMM_STATE_FILE="$tmp/st.json" IPTMM_LOCK_FILE="$tmp/lk" ipt_engine check >/dev/null || return 1
+  CONF="$ssh_udp_conf"
+  IPTMM_TEST_SSH_PORTS="2222" IPTMM_STATE_FILE="$tmp/st.json" IPTMM_LOCK_FILE="$tmp/lk" ipt_engine check >/dev/null || return 1
+  IPTMM_TEST_SSH_PORTS="2222" port_is_ssh_protected 2222 tcp || return 1
+  if IPTMM_TEST_SSH_PORTS="2222" port_is_ssh_protected 2222 udp; then return 1; fi
+
   local red_out
-  red_out="$(printf 'IPv4: 203.0.113.10 | IPv6: 2001:db8::10\nremote = "sub.example.com:443"\nnet.ipv4.ip_forward = 1\nlisten = "0.0.0.0:10081"\n' | redact_diag_text)"
-  [[ "$red_out" == *"203.0.x.x"* && "$red_out" == *"2001:0db8:x:x::xxxx"* && "$red_out" == *"***.com:443"* && "$red_out" == *"net.ipv4.ip_forward"* && "$red_out" == *"0.0.0.0:10081"* ]] || return 1
+  red_out="$(printf 'IPv4: 203.0.113.10 | IPv6: 2001:db8::10\nremote = "sub.example.com:443"\napi_key = "ak_live_123"\naccess_token = "tok_456"\nclient_secret = '\''cs_789'\''\nprivate_key = "pk_abc"\nauthorization: Bearer jwt_xyz\nnet.ipv4.ip_forward = 1\nlisten = "0.0.0.0:10081"\n' | redact_diag_text)"
+  [[ "$red_out" == *"203.0.x.x"* && "$red_out" == *"2001:0db8:x:x::xxxx"* && "$red_out" == *"***.com:443"* && "$red_out" == *'api_key="***"'* && "$red_out" == *'access_token="***"'* && "$red_out" == *'client_secret="***"'* && "$red_out" == *'private_key="***"'* && "$red_out" == *'authorization:"***"'* && "$red_out" == *"net.ipv4.ip_forward"* && "$red_out" == *"0.0.0.0:10081"* ]] || return 1
   show_usage | grep -q -- '--update-auto' || return 1
   show_usage | grep -q -- 'auto-update' || return 1
   show_usage | grep -q -- 'reload' || return 1
@@ -3267,10 +3534,17 @@ case "${1:-}" in
     ensure_toml_parser || exit 1
     [[ -s "$CONF" ]] || { err "配置文件不存在：$CONF"; exit 1; }
     bkp="$(backup_config)" || { err "备份失败"; exit 1; }
-    apply_config "$bkp"; exit $?
+    allow_ssh_flag=0
+    [[ "${2:-}" == "--allow-ssh-port" ]] && allow_ssh_flag=1
+    apply_config "$bkp" "$allow_ssh_flag"; exit $?
     ;;
   sync) ensure_toml_parser || exit 1; sync_rules "${2:-}"; exit $? ;;
-  reload) ensure_toml_parser || exit 1; reload_rules; exit $? ;;
+  reload)
+    ensure_toml_parser || exit 1
+    allow_ssh_flag=0
+    [[ "${2:-}" == "--allow-ssh-port" ]] && allow_ssh_flag=1
+    reload_rules "$allow_ssh_flag"; exit $?
+    ;;
   clear-runtime) ipt_engine clear; exit $? ;;
   diag)
     if [[ "${2:-}" == "--raw" ]]; then show_ai_diagnostics --raw; else show_ai_diagnostics --redact; fi

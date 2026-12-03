@@ -2,6 +2,12 @@
 
 版本号与 `iptmm.sh` 顶部的 `VERSION` 一致。
 
+## [1.0.3]
+
+- **全局拦截本机 SSH 端口防远程失联**：在交互添加/修改及 `apply`、`sync`、`reload` 全入口自动识别本机 `sshd` / `ssh.socket` 监听端口与当前 `$SSH_CONNECTION` 会话端口；发现规则劫持本机 SSH TCP 端口时默认硬拦截拒绝挂载（不影响其他业务端口或纯 UDP，确需覆盖可显式加 `--allow-ssh-port`）。
+- **`sysctl` 原值快照与容器安全回滚**：调整 `apply_config` 为内核规则挂载成功后再写入 `sysctl`（失败零污染）；首次修改前按条目记录原始值至 `/etc/iptmm/.sysctl-orig`，清空规则或卸载时自动恢复原值，且在检测到本机存在 Docker / WireGuard / Tailscale 等转发网卡时自动保留 `ip_forward` 防容器断网。
+- **隔离运行目录、拦截元数据地址与脱敏加固**：状态与锁文件统一迁入 `0700` 权限的 `/run/iptmm/`（彻底移除 `/tmp` 回退），`systemd` 服务补充 `UMask=0077`；配置校验与域名解析后双重拦截 `169.254.169.254` 等云实例 Metadata 地址；脱敏规则覆盖 `api_key`、`access_token`、`client_secret`、`private_key`、`authorization` 等键名；旧系统 `pip` 兜底安装 `tomli==2.0.2` 强制校验官方 SHA256。
+
 ## [1.0.2]
 
 - **每日 `04:30` 自动更新改为默认关闭**：不再在安装或启动时默认开启后台 root 自更新，降低上游账号失守时的供应链风险；仍可通过菜单 `22` 或 `iptmm auto-update on|off|status` 按需手动启停。
